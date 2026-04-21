@@ -1,0 +1,349 @@
+import json
+import boto3
+from datetime import datetime
+import re
+
+textract = boto3.client("textract")
+dynamodb = boto3.resource("dynamodb")
+ddb_table = dynamodb.Table("OCR_Documents_V2")
+
+# -------------------- PDF ASYNC SETTINGS -------------------- #
+SNS_TOPIC_ARN = "arn:aws:sns:ap-south-1:209483893403:TextractJobResultsTopic"
+TEXTRACT_ROLE_ARN = "arn:aws:iam::209483893403:role/TextractSNSPublishRole"
+
+MAX_GSI2SK_LEN = 900  # safe buffer below 1024 bytes
+
+
+# -------------------- TEXT (LINES) -------------------- #
+def extract_lines(blocks):
+    return [b["Text"] for b in blocks if b.get("BlockType") == "LINE"]
+
+
+# -------------------- FORMS (KEY-VALUE) -------------------- #
+def extract_kv_pairs(blocks):
+    block_map = {b["Id"]: b for b in blocks}
+    key_map, value_map, kvs = {}, {}, {}
+
+    for b in blocks:
+        if b.get("BlockType") == "KEY_VALUE_SET":
+            if "KEY" in b.get("EntityTypes", []):
+                key_map[b["Id"]] = b
+            else:
+                value_map[b["Id"]] = b
+
+    def get_text(block):
+        text = ""
+        if "Relationships" in block:
+            for rel in block["Relationships"]:
+                if rel["Type"] == "CHILD":
+                    for cid in rel["Ids"]:
+                        word = block_map.get(cid)
+                        if word and word.get("BlockType") == "WORD":
+                            text += word.get("Text", "") + " "
+        return text.strip()
+
+    def find_value_block(key_block):
+        if "Relationships" in key_block:
+            for rel in key_block["Relationships"]:
+                if rel["Type"] == "VALUE":
+                    for vid in rel["Ids"]:
+                        return value_map.get(vid)
+        return None
+
+    for _, key_block in key_map.items():
+        key_text = get_text(key_block)
+        value_block = find_value_block(key_block)
+
+        if not key_text or not value_block:
+            continue
+
+        value_text = get_text(value_block)
+        kvs[key_text] = value_text
+
+    return kvs
+
+
+# -------------------- TABLES -------------------- #
+def extract_tables_from_blocks(blocks):
+    block_map = {b["Id"]: b for b in blocks}
+    tables_data = []
+
+    for block in blocks:
+        if block.get("BlockType") != "TABLE":
+            continue
+
+        rows = {}
+        if "Relationships" not in block:
+            continue
+
+        for rel in block["Relationships"]:
+            if rel["Type"] != "CHILD":
+                continue
+
+            for child_id in rel["Ids"]:
+                cell = block_map.get(child_id)
+                if not cell or cell.get("BlockType") != "CELL":
+                    continue
+
+                row_index = cell.get("RowIndex", 0)
+                col_index = cell.get("ColumnIndex", 0)
+
+                cell_text = ""
+                if "Relationships" in cell:
+                    for cell_rel in cell["Relationships"]:
+                        if cell_rel["Type"] == "CHILD":
+                            for word_id in cell_rel["Ids"]:
+                                word = block_map.get(word_id)
+                                if word and word.get("BlockType") == "WORD":
+                                    cell_text += word.get("Text", "") + " "
+
+                cell_text = cell_text.strip()
+
+                if row_index not in rows:
+                    rows[row_index] = {}
+                rows[row_index][col_index] = cell_text
+
+        sorted_rows = []
+        for r in sorted(rows.keys()):
+            row_data = rows[r]
+            max_col = max(row_data.keys()) if row_data else 0
+            sorted_row = [row_data.get(c, "") for c in range(1, max_col + 1)]
+            sorted_rows.append(sorted_row)
+
+        tables_data.append(sorted_rows)
+
+    return tables_data
+
+
+def normalize_row(row):
+    return [c.strip() for c in row if isinstance(c, str) and c.strip()]
+
+
+def table_to_rows(table_rows, section_name):
+    extracted = []
+    for row in table_rows:
+        row = normalize_row(row)
+        if len(row) < 2:
+            continue
+
+        header_words = ["test", "result", "unit", "reference", "interval", "biological"]
+        if any(w in row[0].lower() for w in header_words):
+            continue
+
+        extracted.append({
+            "section": section_name,
+            "field_name": row[0],
+            "value": row[1],
+            "unit": row[2] if len(row) > 2 else "",
+            "reference_range": row[3] if len(row) > 3 else ""
+        })
+    return extracted
+
+
+# -------------------- DDB HELPERS -------------------- #
+def chunk_list(items, size=25):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def batch_write_items(items):
+    for chunk in chunk_list(items, 25):
+        with ddb_table.batch_writer() as batch:
+            for it in chunk:
+                batch.put_item(Item=it)
+
+
+def to_number(value):
+    if not value:
+        return None
+    match = re.search(r"[-+]?\d*\.?\d+", value)
+    if match:
+        return float(match.group())
+    return None
+
+
+def build_field_item(doc_pk, section, field_name, value, unit="", reference_range="", source="", seq=0):
+    field_name_clean = (field_name or "").strip()
+    value_clean = (value or "").strip()
+
+    item = {
+        "PK": doc_pk,
+        "SK": f"FIELD#{section}#{field_name_clean}#{seq}",  # ✅ unique SK
+        "section": section,
+        "field_name": field_name_clean,
+        "value": value_clean,
+        "unit": (unit or "").strip(),
+        "reference_range": (reference_range or "").strip(),
+        "source": source
+    }
+
+    # ✅ GSI2 (text-based exact match) with size check
+    if field_name_clean and value_clean:
+        gsi2sk = f"{value_clean}#{doc_pk}"
+        if len(gsi2sk.encode("utf-8")) <= MAX_GSI2SK_LEN:
+            item["GSI2PK"] = f"FIELD#{field_name_clean}"
+            item["GSI2SK"] = gsi2sk
+        else:
+            item["gsi2_skipped"] = True
+
+    # ✅ GSI1 (numeric search)
+    num = to_number(value_clean)
+    if num is not None:
+        item["GSI1PK"] = f"TEST#{field_name_clean}"
+        item["GSI1SK"] = f"{num:010.2f}#{doc_pk}"
+
+    return item
+
+
+# -------------------- MAIN LAMBDA -------------------- #
+def lambda_handler(event, context):
+    record = event["Records"][0]
+    bucket_name = record["s3"]["bucket"]["name"]
+    file_key = record["s3"]["object"]["key"]
+
+    created_at = datetime.utcnow().isoformat()
+    document_id = f"{file_key}#{created_at}"
+    doc_pk = f"DOC#{document_id}"
+
+    # ============================================================
+    # IMAGE FLOW (SYNC)
+    # ============================================================
+    if file_key.lower().endswith((".jpg", ".jpeg", ".png", ".tiff")):
+        print("IMAGE detected:", file_key)
+
+        response = textract.analyze_document(
+            Document={"S3Object": {"Bucket": bucket_name, "Name": file_key}},
+            FeatureTypes=["FORMS", "TABLES"]
+        )
+
+        blocks = response.get("Blocks", [])
+
+        kv_pairs = extract_kv_pairs(blocks)
+        raw_tables = extract_tables_from_blocks(blocks)
+        lines_text = extract_lines(blocks)
+        full_text = "\n".join(lines_text)
+
+        if len(kv_pairs) > 0:
+            mode = "FORM"
+        elif len(raw_tables) > 0:
+            mode = "TABLE"
+        else:
+            mode = "TEXT"
+
+        meta_item = {
+            "PK": doc_pk,
+            "SK": "META",
+            "document_id": document_id,
+            "bucket": bucket_name,
+            "file_key": file_key,
+            "file_type": "IMAGE",
+            "status": "COMPLETED",
+            "created_at": created_at,
+            "mode": mode,
+            "forms_found": len(kv_pairs),
+            "tables_found": len(raw_tables),
+            "lines_count": len(lines_text),
+            "full_text": full_text
+        }
+
+        ddb_table.put_item(Item=meta_item)
+
+        field_items = []
+
+        # FORMS rows
+        for idx, (k, v) in enumerate(kv_pairs.items()):
+            if not v or not v.strip():
+                continue
+
+            field_items.append(build_field_item(
+                doc_pk=doc_pk,
+                section="FORM",
+                field_name=k.strip(),
+                value=v.strip(),
+                source="FORMS",
+                seq=idx
+            ))
+
+        # TABLE rows
+        seq = 100000
+        for i, table_rows in enumerate(raw_tables):
+            section_name = f"TABLE_{i}"
+            extracted_rows = table_to_rows(table_rows, section_name)
+
+            for r in extracted_rows:
+                seq += 1
+                field_items.append(build_field_item(
+                    doc_pk=doc_pk,
+                    section=r["section"],
+                    field_name=r["field_name"],
+                    value=r["value"],
+                    unit=r.get("unit", ""),
+                    reference_range=r.get("reference_range", ""),
+                    source="TABLES",
+                    seq=seq
+                ))
+
+        if field_items:
+            batch_write_items(field_items)
+
+        return {
+            "statusCode": 200,
+            "body": json.dumps({
+                "message": "Image OCR stored successfully",
+                "document_id": document_id,
+                "pk": doc_pk,
+                "mode": mode,
+                "forms_found": len(kv_pairs),
+                "tables_found": len(raw_tables),
+                "field_rows_saved": len(field_items),
+                "lines_count": len(lines_text)
+            })
+        }
+
+    # ============================================================
+    # PDF FLOW (ASYNC START ONLY)
+    # ============================================================
+    elif file_key.lower().endswith(".pdf"):
+        print("PDF detected:", file_key)
+        print("Starting Textract async job...")
+
+        start_response = textract.start_document_analysis(
+            DocumentLocation={"S3Object": {"Bucket": bucket_name, "Name": file_key}},
+            FeatureTypes=["FORMS", "TABLES"],
+            NotificationChannel={
+                "SNSTopicArn": SNS_TOPIC_ARN,
+                "RoleArn": TEXTRACT_ROLE_ARN
+            }
+        )
+
+        job_id = start_response["JobId"]
+
+        meta_item = {
+            "PK": doc_pk,
+            "SK": "META",
+            "document_id": document_id,
+            "bucket": bucket_name,
+            "file_key": file_key,
+            "file_type": "PDF",
+            "status": "IN_PROGRESS",
+            "created_at": created_at,
+            "job_id": job_id
+        }
+
+        ddb_table.put_item(Item=meta_item)
+
+        return {
+            "statusCode": 200,
+            "body": json.dumps({
+                "message": "PDF Textract job started",
+                "document_id": document_id,
+                "pk": doc_pk,
+                "job_id": job_id
+            })
+        }
+
+    # ============================================================
+    # Unsupported file
+    # ============================================================
+    else:
+        return {"statusCode": 400, "body": "Unsupported file type"}

@@ -1,0 +1,198 @@
+import json
+import boto3
+import re
+
+textract = boto3.client("textract")
+dynamodb = boto3.resource("dynamodb")
+ddb_table = dynamodb.Table("OCR_Documents_V2")
+
+MAX_GSI2SK_LEN = 900
+
+
+# ---------------- UTILITIES ----------------
+def to_number(value):
+    if not value:
+        return None
+    m = re.search(r"[-+]?\d*\.?\d+", value)
+    return float(m.group()) if m else None
+
+
+def extract_lines(blocks):
+    return [b["Text"] for b in blocks if b.get("BlockType") == "LINE"]
+
+
+def extract_kv_pairs(blocks):
+    block_map = {b["Id"]: b for b in blocks}
+    key_map, value_map, kvs = {}, {}, {}
+
+    for b in blocks:
+        if b.get("BlockType") == "KEY_VALUE_SET":
+            if "KEY" in b.get("EntityTypes", []):
+                key_map[b["Id"]] = b
+            else:
+                value_map[b["Id"]] = b
+
+    def text(block):
+        t = ""
+        for r in block.get("Relationships", []):
+            if r["Type"] == "CHILD":
+                for cid in r["Ids"]:
+                    w = block_map.get(cid)
+                    if w and w["BlockType"] == "WORD":
+                        t += w["Text"] + " "
+        return t.strip()
+
+    def value_block(kb):
+        for r in kb.get("Relationships", []):
+            if r["Type"] == "VALUE":
+                for vid in r["Ids"]:
+                    return value_map.get(vid)
+        return None
+
+    for kb in key_map.values():
+        k = text(kb)
+        vb = value_block(kb)
+        if k and vb:
+            kvs[k] = text(vb)
+
+    return kvs
+
+
+def extract_tables(blocks):
+    block_map = {b["Id"]: b for b in blocks}
+    tables = []
+
+    for b in blocks:
+        if b.get("BlockType") != "TABLE":
+            continue
+
+        rows = {}
+        for r in b.get("Relationships", []):
+            if r["Type"] != "CHILD":
+                continue
+
+            for cid in r["Ids"]:
+                cell = block_map.get(cid)
+                if not cell or cell["BlockType"] != "CELL":
+                    continue
+
+                row, col = cell["RowIndex"], cell["ColumnIndex"]
+                txt = ""
+
+                for cr in cell.get("Relationships", []):
+                    if cr["Type"] == "CHILD":
+                        for wid in cr["Ids"]:
+                            w = block_map.get(wid)
+                            if w and w["BlockType"] == "WORD":
+                                txt += w["Text"] + " "
+
+                rows.setdefault(row, {})[col] = txt.strip()
+
+        tables.append([
+            [rows[r].get(c, "") for c in range(1, max(rows[r]) + 1)]
+            for r in sorted(rows)
+        ])
+
+    return tables
+
+
+def build_field_item(pk, section, name, value, seq):
+    item = {
+        "PK": pk,
+        "SK": f"FIELD#{section}#{name}#{seq}",
+        "section": section,
+        "field_name": name,
+        "value": value
+    }
+
+    # GSI2 (text)
+    gsi2sk = f"{value}#{pk}"
+    if len(gsi2sk.encode()) <= MAX_GSI2SK_LEN:
+        item["GSI2PK"] = f"FIELD#{name}"
+        item["GSI2SK"] = gsi2sk
+
+    # GSI1 (numeric)
+    num = to_number(value)
+    if num is not None:
+        item["GSI1PK"] = f"TEST#{name}"
+        item["GSI1SK"] = f"{num:010.2f}#{pk}"
+
+    return item
+
+
+def batch_write(items):
+    with ddb_table.batch_writer() as bw:
+        for it in items:
+            bw.put_item(Item=it)
+
+
+def get_all_blocks(job_id):
+    blocks, token = [], None
+    while True:
+        args = {"JobId": job_id}
+        if token:
+            args["NextToken"] = token
+        r = textract.get_document_analysis(**args)
+        blocks.extend(r["Blocks"])
+        token = r.get("NextToken")
+        if not token:
+            break
+    return blocks
+
+
+# ---------------- LAMBDA HANDLER ----------------
+def lambda_handler(event, context):
+    msg = json.loads(event["Records"][0]["Sns"]["Message"])
+    if msg["Status"] != "SUCCEEDED":
+        return
+
+    job_id = msg["JobId"]
+    file_key = msg["DocumentLocation"]["S3ObjectName"]
+
+    blocks = get_all_blocks(job_id)
+
+    # 🔥 GROUP BY PAGE (FIXES UNORDERED ISSUE)
+    pages = {}
+    for b in blocks:
+        pages.setdefault(b.get("Page", 1), []).append(b)
+
+    # 🔥 PROCESS EACH PAGE AS SEPARATE REPORT
+    for page_no in sorted(pages.keys()):
+        page_blocks = pages[page_no]
+        pk = f"REPORT#{file_key}#PAGE#{page_no}"
+
+        kvs = extract_kv_pairs(page_blocks)
+        tables = extract_tables(page_blocks)
+        lines = extract_lines(page_blocks)
+
+        # META
+        ddb_table.put_item(Item={
+            "PK": pk,
+            "SK": "META",
+            "file_key": file_key,
+            "page_number": page_no,
+            "lines_count": len(lines),
+            "forms_found": len(kvs),
+            "tables_found": len(tables),
+            "full_text": "\n".join(lines)
+        })
+
+        items = []
+        seq = 0
+
+        for k, v in kvs.items():
+            seq += 1
+            items.append(build_field_item(pk, "FORM", k, v, seq))
+
+        for ti, table in enumerate(tables):
+            for row in table:
+                if len(row) >= 2:
+                    seq += 1
+                    items.append(build_field_item(
+                        pk, f"TABLE_{ti}", row[0], row[1], seq
+                    ))
+
+        if items:
+            batch_write(items)
+
+    return {"statusCode": 200}
